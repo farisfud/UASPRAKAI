@@ -1,9 +1,14 @@
 import streamlit as st
 import pandas as pd
 import numpy as np
-import joblib
 import os
 from datetime import datetime
+from sklearn.model_selection import train_test_split
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline
+from sklearn.impute import SimpleImputer
+from sklearn.preprocessing import StandardScaler, OneHotEncoder
+from sklearn.ensemble import RandomForestClassifier
 
 # Konfigurasi Halaman
 st.set_page_config(
@@ -12,12 +17,43 @@ st.set_page_config(
     layout="wide"
 )
 
-# Load Model Pipeline
+# Latih & Cache Model Langsung di Server (Kebal Perbedaan Versi Sklearn)
 @st.cache_resource
-def load_model():
-    return joblib.load('model_jantung.pkl')
+def get_trained_model():
+    df = pd.read_csv('heart.csv')
+    X = df.drop('HeartDisease', axis=1)
+    y = df['HeartDisease']
 
-model = load_model()
+    X['RestingBP'] = X['RestingBP'].replace(0, np.nan)
+    X['Cholesterol'] = X['Cholesterol'].replace(0, np.nan)
+
+    X_train, _, y_train, _ = train_test_split(
+        X, y, test_size=0.2, random_state=42, stratify=y
+    )
+
+    num_features = ['Age', 'RestingBP', 'Cholesterol', 'FastingBS', 'MaxHR', 'Oldpeak']
+    cat_features = ['Sex', 'ChestPainType', 'RestingECG', 'ExerciseAngina', 'ST_Slope']
+
+    preprocessor = ColumnTransformer(transformers=[
+        ('num', Pipeline([
+            ('imputer', SimpleImputer(strategy='median')),
+            ('scaler', StandardScaler())
+        ]), num_features),
+        ('cat', Pipeline([
+            ('encoder', OneHotEncoder(handle_unknown='ignore'))
+        ]), cat_features)
+    ])
+
+    model = Pipeline(steps=[
+        ('preprocessor', preprocessor),
+        ('classifier', RandomForestClassifier(
+            n_estimators=200, max_depth=8, min_samples_split=2, random_state=42
+        ))
+    ])
+    model.fit(X_train, y_train)
+    return model
+
+model = get_trained_model()
 LOG_FILE = 'monitoring_log.csv'
 
 # Fungsi menyimpan log prediksi untuk Monitoring (Poin 8 UAS)
@@ -82,7 +118,6 @@ with tab1:
 
     st.markdown("---")
     if st.button("🚀 Prediksi Risiko Sekarang", type="primary", use_container_width=True):
-        # Ubah 0 pada RestingBP/Cholesterol menjadi NaN agar diproses SimpleImputer di pipeline
         bp_val = np.nan if resting_bp == 0 else resting_bp
         chol_val = np.nan if cholesterol == 0 else cholesterol
 
@@ -103,21 +138,19 @@ with tab1:
         pred = model.predict(input_data)[0]
         prob = model.predict_proba(input_data)[0][1]
 
-        # Simpan ke log monitoring
         save_log(
             {'Age': age, 'Sex': sex, 'ChestPainType': chest_pain, 'RestingBP': resting_bp, 'Cholesterol': cholesterol, 'MaxHR': max_hr},
             pred,
             prob
         )
 
-        # Tampilkan Hasil
         res_col1, res_col2 = st.columns([2, 1])
         with res_col1:
             if pred == 1:
-                st.error(f"### ⚠️ Hasil: BERISIKO TINGGI Penyakit Jantung")
+                st.error("### ⚠️ Hasil: BERISIKO TINGGI Penyakit Jantung")
                 st.write(f"Sistem mendeteksi probabilitas risiko sebesar **{prob*100:.1f}%**. Disarankan segera berkonsultasi dengan dokter spesialis jantung untuk pemeriksaan klinis lanjutan.")
             else:
-                st.success(f"### ✅ Hasil: RISIKO RENDAH (Normal)")
+                st.success("### ✅ Hasil: RISIKO RENDAH (Normal)")
                 st.write(f"Sistem mendeteksi probabilitas risiko penyakit jantung sebesar **{prob*100:.1f}%** (Tingkat keyakinan normal: **{(1-prob)*100:.1f}%**). Tetap jaga pola hidup sehat.")
         
         with res_col2:
@@ -145,7 +178,6 @@ with tab2:
         m2.metric("Proporsi Berisiko Tinggi", f"{risk_pct:.1f}%")
         m3.metric("Rata-rata Confidence Score", f"{avg_conf:.1f}%")
 
-        # Peringatan Monitoring Otomatis
         if avg_conf < 70.0:
             st.warning("⚠️ **Peringatan Monitoring:** Rata-rata *Confidence Score* turun di bawah 70%. Terdapat indikasi *data drift* atau pola pasien baru di luar distribusi data latih. Evaluasi ulang model disarankan.")
         else:
@@ -157,7 +189,6 @@ with tab2:
         st.markdown("#### Riwayat Log Prediksi Terbaru")
         st.dataframe(df_log.iloc[::-1], use_container_width=True)
 
-        # Tombol reset log jika diperlukan sebelum demo
         if st.button("🗑️ Reset Log Monitoring"):
             os.remove(LOG_FILE)
             st.rerun()
